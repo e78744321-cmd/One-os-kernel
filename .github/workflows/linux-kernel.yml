@@ -1,5 +1,5 @@
 
-name: con
+name: ONE OS Linux ARM64 Build
 
 on:
   workflow_dispatch:
@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build:
-    name: Build ONE OS
+    name: Build ONE OS ARM64
     runs-on: ubuntu-24.04
     timeout-minutes: 180
 
@@ -24,23 +24,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            bc \
-            bison \
-            build-essential \
-            flex \
-            git \
-            libssl-dev \
-            libelf-dev \
-            libncurses-dev \
+            bc bison build-essential flex git \
+            libssl-dev libelf-dev libncurses-dev \
             gcc-aarch64-linux-gnu \
             binutils-aarch64-linux-gnu \
-            qemu-system-arm \
-            cpio \
-            gzip \
-            xz-utils \
-            file
+            qemu-system-arm cpio gzip xz-utils file \
+            python3
 
-      - name: Download Linux kernel
+      # ============================
+      # LINUX KERNEL
+      # ============================
+
+      - name: Download Linux 6.12
         run: |
           git clone --depth=1 \
             --branch linux-6.12.y \
@@ -80,7 +75,12 @@ jobs:
           make -j"$(nproc)" Image
 
           mkdir -p ../output
-          cp arch/arm64/boot/Image ../output/oneos-linux-arm64.Image
+          cp arch/arm64/boot/Image \
+            ../output/oneos-linux-arm64.Image
+
+      # ============================
+      # BUSYBOX
+      # ============================
 
       - name: Download BusyBox
         run: |
@@ -88,7 +88,44 @@ jobs:
             https://github.com/mirror/busybox.git \
             busybox-src
 
-      - name: Compile BusyBox
+      - name: Fix BusyBox ARM64 SHA-NI bug
+        working-directory: busybox-src
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("libbb/hash_md5_sha.c")
+          s = p.read_text()
+
+          old = """#if ENABLE_SHA1_HWACCEL
+                 || ctx->process_block == sha1_process_block64_shaNI
+          #endif"""
+
+          new = """#if ENABLE_SHA1_HWACCEL && defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
+                 || ctx->process_block == sha1_process_block64_shaNI
+          #endif"""
+
+          if old in s:
+              s = s.replace(old, new, 1)
+              p.write_text(s)
+              print("Applied ARM64 SHA-NI compatibility fix.")
+          elif "ctx->process_block == sha1_process_block64_shaNI" not in s:
+              print("SHA-NI reference already absent.")
+          else:
+              print("Checking whether source already contains architecture guard...")
+              lines = s.splitlines()
+              found = False
+              for i, line in enumerate(lines):
+                  if "ctx->process_block == sha1_process_block64_shaNI" in line:
+                      context = "\n".join(lines[max(0, i-2):i])
+                      if "__x86_64__" in context or "__i386__" in context:
+                          found = True
+              if not found:
+                  raise SystemExit("Could not safely patch BusyBox SHA-NI code.")
+              print("Architecture guard already exists.")
+          PY
+
+      - name: Configure BusyBox
         working-directory: busybox-src
         run: |
           export ARCH=arm64
@@ -101,15 +138,35 @@ jobs:
             .config
 
           make oldconfig </dev/null
+
+          grep CONFIG_STATIC .config
+
+      - name: Compile BusyBox
+        working-directory: busybox-src
+        run: |
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+
           make -j"$(nproc)"
 
           make CONFIG_PREFIX="$GITHUB_WORKSPACE/rootfs" install
+
+      # ============================
+      # ONE OS USERSPACE
+      # ============================
 
       - name: Create ONE OS userspace
         run: |
           ROOT="$GITHUB_WORKSPACE/rootfs"
 
-          mkdir -p "$ROOT"/{dev,proc,sys,tmp,etc,root,home,run}
+          mkdir -p "$ROOT"/dev
+          mkdir -p "$ROOT"/proc
+          mkdir -p "$ROOT"/sys
+          mkdir -p "$ROOT"/tmp
+          mkdir -p "$ROOT"/etc
+          mkdir -p "$ROOT"/root
+          mkdir -p "$ROOT"/home
+          mkdir -p "$ROOT"/run
 
           cat > "$ROOT/init" <<'EOF'
           #!/bin/sh
@@ -132,7 +189,7 @@ jobs:
           echo ""
           echo "ONE OS userspace ready!"
           echo ""
-          echo "Type 'help' to see commands."
+          echo "Type help to see commands."
           echo ""
 
           export HOME=/root
@@ -146,14 +203,16 @@ jobs:
 
           cat > "$ROOT/bin/help" <<'EOF'
           #!/bin/sh
-          echo "ONE OS commands:"
-          echo " help     - show commands"
-          echo " uname    - kernel information"
-          echo " ls       - list files"
-          echo " pwd      - current directory"
-          echo " clear    - clear screen"
-          echo " reboot   - reboot system"
-          echo " poweroff - power off system"
+          echo "================================"
+          echo "           ONE OS HELP"
+          echo "================================"
+          echo "help     - show commands"
+          echo "uname    - kernel information"
+          echo "ls       - list files"
+          echo "pwd      - current directory"
+          echo "clear    - clear screen"
+          echo "reboot   - reboot system"
+          echo "poweroff - power off system"
           EOF
 
           chmod +x "$ROOT/bin/help"
@@ -170,10 +229,14 @@ jobs:
           Independent ARM64 Operating System.
           EOF
 
-          chmod +x "$ROOT/bin/"* || true
+      # ============================
+      # INITRAMFS
+      # ============================
 
       - name: Package initramfs
         run: |
+          mkdir -p output
+
           cd rootfs
 
           find . -print0 | \
@@ -182,10 +245,14 @@ jobs:
 
           cd ..
 
+          ls -lh output
           file output/oneos-linux-arm64.Image
-          ls -lh output/
 
-      - name: Test Linux in QEMU
+      # ============================
+      # QEMU BOOT TEST
+      # ============================
+
+      - name: Test ONE OS in QEMU
         run: |
           set +e
 
@@ -210,25 +277,39 @@ jobs:
             echo "ONE OS QEMU BOOT: SUCCESS"
           else
             echo "ONE OS QEMU BOOT: FAILED"
+            echo "QEMU exit code: $STATUS"
             exit 1
           fi
 
-      - name: Create build information
+      # ============================
+      # BUILD INFORMATION
+      # ============================
+
+      - name: Create README
         run: |
           cat > output/README.txt <<'EOF'
-          ONE OS ARM64
+          =================================
+                   ONE OS ARM64
+          =================================
+
           Version: 0.1
           Kernel: Linux 6.12
           Architecture: ARM64
           Platform: QEMU virt
 
-          Files:
+          FILES:
+
           oneos-linux-arm64.Image
           oneos-initramfs.cpio.gz
+          qemu.log
 
-          This build is intended for QEMU testing.
-          It is NOT a ready-to-flash phone image.
+          This build is intended for QEMU.
+          It is not a ready-to-flash phone image.
           EOF
+
+      # ============================
+      # ARTIFACT
+      # ============================
 
       - name: Upload ONE OS
         uses: actions/upload-artifact@v4
