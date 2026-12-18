@@ -1,0 +1,176 @@
+
+name: ONE OS Linux ARM64
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/linux-kernel.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential flex git \
+            libssl-dev libelf-dev dwarves cpio \
+            gzip xz-utils \
+            gcc-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            libc6-dev-arm64-cross \
+            qemu-system-arm
+
+      - name: Download Linux 6.12 LTS
+        run: |
+          git clone --depth=1 \
+            --branch linux-6.12.y \
+            https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git linux
+
+      - name: Configure kernel
+        working-directory: linux
+        run: |
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+
+          make defconfig
+
+          ./scripts/config --enable CONFIG_BLK_DEV_INITRD
+          ./scripts/config --enable CONFIG_DEVTMPFS
+          ./scripts/config --enable CONFIG_DEVTMPFS_MOUNT
+          ./scripts/config --enable CONFIG_PROC_FS
+          ./scripts/config --enable CONFIG_SYSFS
+          ./scripts/config --enable CONFIG_TMPFS
+          ./scripts/config --enable CONFIG_BINFMT_ELF
+          ./scripts/config --enable CONFIG_SERIAL_AMBA_PL011
+          ./scripts/config --enable CONFIG_SERIAL_AMBA_PL011_CONSOLE
+          ./scripts/config --enable CONFIG_VIRTIO
+          ./scripts/config --enable CONFIG_VIRTIO_MMIO
+          ./scripts/config --enable CONFIG_VIRTIO_BLK
+          ./scripts/config --enable CONFIG_EXT4_FS
+
+          make olddefconfig
+
+      - name: Compile Linux
+        working-directory: linux
+        run: |
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          make -j"$(nproc)" Image
+
+      - name: Build BusyBox
+        run: |
+          git clone --depth=1 https://git.busybox.net/busybox busybox-src
+          cd busybox-src
+
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
+
+          sed -i 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' .config
+
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          make -j"$(nproc)" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            CONFIG_PREFIX="$GITHUB_WORKSPACE/rootfs" install
+
+      - name: Create ONE OS userspace
+        run: |
+          mkdir -p rootfs/{dev,proc,sys,tmp,etc,root}
+
+          cat > rootfs/init <<'EOF'
+          #!/bin/sh
+
+          mount -t devtmpfs devtmpfs /dev
+          mount -t proc proc /proc
+          mount -t sysfs sysfs /sys
+          mount -t tmpfs tmpfs /tmp
+
+          echo
+          echo "================================"
+          echo "            ONE OS"
+          echo "================================"
+          echo
+          echo "Linux Kernel: ARM64"
+          echo "Userspace: BusyBox"
+          echo
+          echo "Welcome to ONE OS Linux!"
+          echo
+
+          exec /bin/sh
+          EOF
+
+          chmod +x rootfs/init
+
+          cat > rootfs/bin/help <<'EOF'
+          #!/bin/sh
+          echo "ONE OS commands:"
+          echo "help - Help"
+          echo "uname - Kernel information"
+          echo "free - Memory information"
+          echo "ls - List files"
+          echo "mount - Mounted filesystems"
+          echo "reboot - Restart"
+          EOF
+
+          chmod +x rootfs/bin/help
+
+          cd rootfs
+          find . -print0 | cpio --null -o --format=newc | gzip -9 \
+            > ../oneos-initramfs.cpio.gz
+
+      - name: Test Linux in QEMU
+        run: |
+          set +e
+
+          { sleep 12; printf 'help\nuname -a\nfree\n'; } |
+          timeout 35s qemu-system-aarch64 \
+            -machine virt \
+            -cpu cortex-a57 \
+            -m 1024M \
+            -nographic \
+            -monitor none \
+            -serial stdio \
+            -kernel linux/arch/arm64/boot/Image \
+            -initrd oneos-initramfs.cpio.gz \
+            -append "console=ttyAMA0 rdinit=/init panic=-1" \
+            > qemu.log 2>&1
+
+          status=$?
+          set -e
+
+          cat qemu.log
+
+          if [ "$status" -ne 0 ] && [ "$status" -ne 124 ]; then
+            exit 1
+          fi
+
+          grep -F "Welcome to ONE OS Linux!" qemu.log
+          grep -F "ONE OS commands:" qemu.log
+
+      - name: Package
+        run: |
+          mkdir -p dist
+
+          cp linux/arch/arm64/boot/Image \
+            dist/oneos-linux-arm64.Image
+
+          cp oneos-initramfs.cpio.gz \
+            dist/oneos-initramfs.cpio.gz
+
+          echo "ONE OS Linux ARM64 QEMU build" > dist/README.txt
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ONE-OS-Linux-ARM64
+          path: dist/
+          
